@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lost Phone Crowd Finder — privacy demo</title>
+<style>
+  :root{--bg:#0c0f14;--card:#151a22;--line:#26303d;--text:#e8eef5;--muted:#93a3b5;
+        --accent:#35d0a5;--warn:#ffb454;--danger:#ff6b6b}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);
+    font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+  header,main{max-width:1080px;margin:0 auto;padding:20px}
+  h1{margin:8px 0 4px;font-size:clamp(26px,4vw,40px)}
+  .sub{color:var(--muted);max-width:760px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media(max-width:820px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}
+  .card h2{margin:0 0 6px;font-size:18px}.card p{color:var(--muted);margin:6px 0 12px;font-size:14px}
+  button{background:var(--accent);color:#06251b;border:0;border-radius:9px;
+    padding:10px 16px;font-weight:650;cursor:pointer;margin:4px 6px 4px 0}
+  button.secondary{background:transparent;color:var(--text);border:1px solid var(--line)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  input{background:#0d1117;color:var(--text);border:1px solid var(--line);
+    border-radius:9px;padding:10px;width:100%;margin-bottom:8px}
+  code{word-break:break-all;color:var(--accent);font-size:13px}
+  .mono{font-family:ui-monospace,Menlo,monospace;font-size:13px;color:var(--muted);word-break:break-all}
+  #map{width:100%;height:340px;border-radius:10px;border:1px solid var(--line);cursor:crosshair;background:#0d1420}
+  #log{white-space:pre-wrap;font-family:ui-monospace,Menlo,monospace;font-size:13px;
+    background:#0d1117;border:1px solid var(--line);border-radius:10px;padding:12px;min-height:120px}
+  .pill{display:inline-block;padding:2px 10px;border-radius:99px;border:1px solid var(--line);font-size:13px}
+  .on{color:var(--warn);border-color:var(--warn)} .off{color:var(--muted)}
+  li{margin:6px 0;color:var(--muted)} li b{color:var(--text)}
+  footer{color:var(--muted);font-size:13px;max-width:1080px;margin:0 auto;padding:0 20px 28px}
+</style>
+</head>
+<body>
+<header>
+  <h1>📱 Lost Phone Crowd Finder</h1>
+  <p class="sub">An Apple Find&nbsp;My–inspired, crowdsourced lost-phone demo.
+  The lost phone broadcasts a Bluetooth-style ID that <b>rotates every
+  15&nbsp;minutes</b>. Nearby helper phones report sightings anonymously —
+  no helper identity, no precise location, and only while Lost Mode is on.
+  This page simulates all three roles: owner, lost phone, and helpers.</p>
+  <span class="pill off" id="lostPill">Lost Mode: OFF</span>
+  <span class="pill">Rotating ID changes in <span id="countdown">–</span></span>
+</header>
+
+<main class="grid">
+  <section class="card">
+    <h2>1 · Register the phone (owner)</h2>
+    <p>The server returns an owner key + device secret <b>once</b> and stores
+       neither — only hashes of the next 24&nbsp;h of rotating IDs. The secret
+       stays in this page's memory, playing the phone's role.</p>
+    <input id="name" value="Charan's phone" maxlength="60" aria-label="Device name">
+    <button id="registerBtn">Register phone</button>
+    <div class="mono" id="regInfo">Not registered yet.</div>
+    <p>Current broadcast ID (what a stranger's phone would hear):<br>
+       <code id="rotId">— register first —</code></p>
+  </section>
+
+  <section class="card">
+    <h2>2 · Lost Mode (owner key required)</h2>
+    <p>Sightings are accepted <b>only</b> in Lost Mode. Outside it, the server
+       stores nothing about where the phone was seen — that is the
+       anti-stalking rule.</p>
+    <button id="lostBtn" disabled>Turn Lost Mode ON</button>
+    <button id="foundBtn" class="secondary" disabled>Found it — turn OFF</button>
+    <h2 style="margin-top:20px">4 · Owner timeline</h2>
+    <p>Only the owner key can read sightings. Try it before any sighting,
+       then after helpers report.</p>
+    <button id="timelineBtn" disabled>Load my timeline</button>
+    <ul id="timeline"></ul>
+  </section>
+
+  <section class="card">
+    <h2>3 · Helper phones report a sighting</h2>
+    <p>Click the map to place a helper, or simulate one nearby. The helper
+       sends only the rotating ID it heard + a coarse location. The server
+       fuzzes it to a ~111&nbsp;m grid cell and stores a salted hash of the
+       helper token — never who the helper is.</p>
+    <canvas id="map" width="640" height="440"></canvas>
+    <p class="mono" id="helperInfo">Simulated area: Hyderabad. Click to place a helper.</p>
+    <button id="sightBtn" disabled>Helper reports sighting</button>
+    <button id="randomBtn" class="secondary" disabled>Simulate random helper</button>
+  </section>
+
+  <section class="card">
+    <h2>What just happened?</h2>
+    <div id="log">Register the phone to begin the demo.</div>
+    <p><b>Privacy checklist:</b> rotating HMAC IDs (unlinkable) · server holds
+       only ID hashes · helper identity never stored · location fuzzed ·
+       Lost-Mode-only collection · sightings auto-expire in 7 days ·
+       rate limits + duplicate suppression.</p>
+  </section>
+</main>
+<footer>Demo simulation — no real Bluetooth. Honest limits and the full
+privacy design are in the README. Designed by Charan.</footer>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const EPOCH = 900;                       // 15 minutes, matches finder.py
+let device = null;                        // {device_id, owner_key, device_secret}
+let helperPos = {lat: 17.3850, lon: 78.4867};
+let sightings = [];
+const helperToken = "helper-" + Math.random().toString(36).slice(2); // anonymous, per session
+
+function log(msg){ $("log").textContent = msg; }
+
+async function api(path, opts = {}){
+  const r = await fetch(path, {headers: {"Content-Type": "application/json",
+    ...(device ? {"X-Owner-Key": device.owner_key} : {})}, ...opts});
+  const data = await r.json().catch(() => ({}));
+  if(!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+
+/* The phone's job: rotating ID = HMAC-SHA256(secret, "epoch:<n>")[:16 bytes].
+   Computed here in the browser, exactly as finder.rotating_id does. */
+async function rotatingId(){
+  const secret = Uint8Array.from(device.device_secret.match(/../g),
+                                 h => parseInt(h, 16));
+  const key = await crypto.subtle.importKey("raw", secret,
+    {name: "HMAC", hash: "SHA-256"}, false, ["sign"]);
+  const epoch = Math.floor(Date.now() / 1000 / EPOCH);
+  const sig = await crypto.subtle.sign("HMAC", key,
+    new TextEncoder().encode("epoch:" + epoch));
+  return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, "0"))
+           .join("").slice(0, 32);
+}
+
+async function refreshRotId(){
+  const left = EPOCH - (Math.floor(Date.now() / 1000) % EPOCH);
+  $("countdown").textContent = Math.floor(left / 60) + "m " + (left % 60) + "s";
+  if(device) $("rotId").textContent = await rotatingId();
+}
+setInterval(refreshRotId, 1000); refreshRotId();
+
+$("registerBtn").onclick = async () => {
+  try{
+    device = await api("/api/devices", {method: "POST",
+      body: JSON.stringify({name: $("name").value})});
+    $("regInfo").innerHTML = "device_id: " + device.device_id +
+      "<br>owner_key: " + device.owner_key +
+      "<br>device_secret: (kept on the 'phone', server forgot it)";
+    for(const id of ["lostBtn","foundBtn","timelineBtn","sightBtn","randomBtn"])
+      $(id).disabled = false;
+    await refreshRotId();
+    log("Registered. Server stored only hashes of the next 24 h of rotating IDs.\n" +
+        "Next: try a helper sighting BEFORE Lost Mode — it will be rejected.");
+  }catch(e){ log("Error: " + e.message); }
+};
+
+async function setLost(lost){
+  try{
+    const r = await api(`/api/devices/${device.device_id}/lost`,
+      {method: "POST", body: JSON.stringify({lost})});
+    $("lostPill").textContent = "Lost Mode: " + (r.lost_mode ? "ON" : "OFF");
+    $("lostPill").className = "pill " + (r.lost_mode ? "on" : "off");
+    log(r.lost_mode ? "Lost Mode ON. Helper sightings will now be accepted."
+                    : "Lost Mode OFF. New sightings will be rejected again.");
+  }catch(e){ log("Error: " + e.message); }
+}
+$("lostBtn").onclick = () => setLost(true);
+$("foundBtn").onclick = () => setLost(false);
+
+async function reportSighting(lat, lon, label){
+  try{
+    const r = await api("/api/sightings", {method: "POST", body: JSON.stringify({
+      rotating_id: await rotatingId(), lat, lon, helper_token: helperToken})});
+    log(label + " sighting accepted.\nHelper was at " + lat.toFixed(5) + ", " +
+        lon.toFixed(5) + "\nServer stored only the fuzzed grid cell " +
+        r.lat + ", " + r.lon + " and a salted helper hash.");
+    await loadTimeline();
+  }catch(e){ log(label + " sighting rejected: " + e.message); }
+}
+$("sightBtn").onclick = () =>
+  reportSighting(helperPos.lat, helperPos.lon, "Helper");
+$("randomBtn").onclick = () => {
+  helperPos = {lat: 17.3850 + (Math.random() - .5) * .04,
+               lon: 78.4867 + (Math.random() - .5) * .06};
+  drawMap();
+  reportSighting(helperPos.lat, helperPos.lon, "Random helper");
+};
+
+async function loadTimeline(){
+  const r = await api(`/api/devices/${device.device_id}/timeline`);
+  sightings = r.sightings;
+  $("timeline").innerHTML = sightings.length
+    ? sightings.map(s => `<li><b>${new Date(s.seen_at * 1000).toLocaleTimeString()}</b>
+        — near ${s.lat}, ${s.lon} <span class="mono">(helper ${s.helper_hash})</span></li>`).join("")
+    : "<li>No sightings yet.</li>";
+  drawMap();
+}
+$("timelineBtn").onclick = () =>
+  loadTimeline().catch(e => log("Error: " + e.message));
+
+/* --- tiny simulation map: Hyderabad bounding box on a canvas --- */
+const BOUNDS = {latMin: 17.355, latMax: 17.415, lonMin: 78.436, lonMax: 78.537};
+const xy = (lat, lon, w, h) => [
+  (lon - BOUNDS.lonMin) / (BOUNDS.lonMax - BOUNDS.lonMin) * w,
+  h - (lat - BOUNDS.latMin) / (BOUNDS.latMax - BOUNDS.latMin) * h];
+
+function drawMap(){
+  const c = $("map"), ctx = c.getContext("2d"), w = c.width, h = c.height;
+  ctx.fillStyle = "#0d1420"; ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = "#1d2a3a";
+  for(let i = 1; i < 8; i++){
+    ctx.beginPath(); ctx.moveTo(w * i / 8, 0); ctx.lineTo(w * i / 8, h); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, h * i / 8); ctx.lineTo(w, h * i / 8); ctx.stroke();
+  }
+  ctx.fillStyle = "#5b7186"; ctx.font = "13px system-ui";
+  ctx.fillText("Hyderabad (simulation grid — each cell ≈ 800 m)", 12, 20);
+  for(const s of sightings){                       // owner-visible sightings
+    const [x, y] = xy(s.lat, s.lon, w, h);
+    ctx.fillStyle = "rgba(53,208,165,.25)";
+    ctx.beginPath(); ctx.arc(x, y, 16, 0, 7); ctx.fill();
+    ctx.fillStyle = "#35d0a5";
+    ctx.beginPath(); ctx.arc(x, y, 5, 0, 7); ctx.fill();
+  }
+  const [hx, hy] = xy(helperPos.lat, helperPos.lon, w, h);   // helper phone
+  ctx.fillStyle = "#ffb454";
+  ctx.beginPath(); ctx.arc(hx, hy, 6, 0, 7); ctx.fill();
+  ctx.fillText("helper", hx + 10, hy + 4);
+}
+$("map").onclick = e => {
+  const r = e.target.getBoundingClientRect();
+  const fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
+  helperPos = {lon: BOUNDS.lonMin + fx * (BOUNDS.lonMax - BOUNDS.lonMin),
+               lat: BOUNDS.latMax - fy * (BOUNDS.latMax - BOUNDS.latMin)};
+  $("helperInfo").textContent = "Helper placed at " +
+    helperPos.lat.toFixed(5) + ", " + helperPos.lon.toFixed(5);
+  drawMap();
+};
+drawMap();
+</script>
+</body>
+</html>
